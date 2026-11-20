@@ -88,28 +88,64 @@ async function api(url, method, apiPath, { body, auth } = {}) {
 const tokenAuth = (cfg) => `token ${cfg.token}`;
 const enc = encodeURIComponent;
 
-// ---------------------------------------------------------------- config
-function loadConfig() {
-  try { return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { return null; }
+// ---------------------------------------------------------------- config (multiple accounts)
+// config.json: { current: "user@host", accounts: { "user@host": { url, user, token, tokenName, gitName?, gitEmail? } } }
+const accountId = (cfg) => `${cfg.user}@${new URL(cfg.url).host}`;
+
+function loadStore() {
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch { return { current: null, accounts: {} }; }
+  if (raw.accounts) return raw;
+  if (raw.token) return { current: accountId(raw), accounts: { [accountId(raw)]: raw } }; // old single-account format
+  return { current: null, accounts: {} };
 }
 
-function saveConfig(cfg) {
+function saveStore(store) {
   fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(store, null, 2) + '\n', { mode: 0o600 });
   fs.chmodSync(CONFIG_FILE, 0o600);
 }
 
+function loadConfig() {
+  const store = loadStore();
+  return (store.current && store.accounts[store.current]) || null;
+}
+
+function saveConfig(cfg) {
+  const store = loadStore();
+  store.accounts[accountId(cfg)] = cfg;
+  store.current = accountId(cfg);
+  saveStore(store);
+}
+
+// git args/env so commits and pushes use the current account instead of whatever the keychain holds
+function identityArgs(cfg) {
+  return cfg?.gitName && cfg?.gitEmail ? ['-c', `user.name=${cfg.gitName}`, '-c', `user.email=${cfg.gitEmail}`] : [];
+}
+
+function pushAuth(cfg, remote) {
+  if (!cfg?.token || !remote.startsWith('http') || remoteHost(remote) !== new URL(cfg.url).host) return { args: [], env: {} };
+  const helper = '!f() { test "$1" = get && echo "username=$CORTEX_GIT_USER" && echo "password=$CORTEX_GIT_TOKEN"; }; f';
+  return {
+    args: ['-c', 'credential.helper=', '-c', `credential.helper=${helper}`],
+    env: { CORTEX_GIT_USER: cfg.user, CORTEX_GIT_TOKEN: cfg.token },
+  };
+}
+
 // ---------------------------------------------------------------- commands
-async function setup() {
-  let url = ENV_URL || loadConfig()?.url;
+async function setup({ newAccount = false } = {}) {
+  const current = loadConfig();
+  let url = ENV_URL || (newAccount ? '' : current?.url);
   if (!url) {
-    url = normalizeUrl(await ask('  Gitea server URL (e.g. https://git.example.com): '));
+    if (newAccount) step('Add account');
+    const def = current?.url || '';
+    url = normalizeUrl((await ask(`  Gitea server URL${def ? ` [${def}]` : ' (e.g. https://git.example.com)'}: `)) || def);
     if (!url) die('a server URL is required (or set CORTEX_URL)');
   }
   let host;
   try { host = new URL(url).host; } catch { die(`not a valid URL: ${url}`); }
 
-  if (!loadConfig()?.token) await scan();
+  if (!current?.token && !newAccount) await scan();
 
   step('Git');
   ok(git(['--version']).out);
@@ -129,36 +165,48 @@ async function setup() {
   }
   ok(`credential.helper = ${helper}`);
 
-  step(`Login to ${url}`);
-  const existing = loadConfig();
-  if (existing?.token && existing.url === url) {
-    const r = await api(existing.url, 'GET', '/user', { auth: tokenAuth(existing) });
-    if (r.ok) { ok(`already set up as ${r.data.login}`); return existing; }
+  step(newAccount ? `Log in to ${url}` : `Login to ${url}`);
+  if (!newAccount && current?.token && current.url === url) {
+    const r = await api(current.url, 'GET', '/user', { auth: tokenAuth(current) });
+    if (r.ok) {
+      ok(`already set up as ${r.data.login}`);
+      console.log(`  ${c.dim('add another account: ctx account add · switch: ctx switch')}`);
+      return current;
+    }
     warn('saved token is no longer valid — creating a new one');
   }
 
-  const filled = git(['credential', 'fill'], {
-    check: false,
-    input: `protocol=https\nhost=${host}\n\n`,
-    env: { GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', SSH_ASKPASS: '' },
-  }).out;
-  let user = /^username=(.*)$/m.exec(filled)?.[1] || '';
-  let pass = /^password=(.*)$/m.exec(filled)?.[1] || '';
+  // first setup reuses the git login saved in the keychain; a new account always asks
+  let user = '';
+  let pass = '';
+  if (!newAccount) {
+    const filled = git(['credential', 'fill'], {
+      check: false,
+      input: `protocol=https\nhost=${host}\n\n`,
+      env: { GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', SSH_ASKPASS: '' },
+    }).out;
+    user = /^username=(.*)$/m.exec(filled)?.[1] || '';
+    pass = /^password=(.*)$/m.exec(filled)?.[1] || '';
+  }
+  let profile = null;
   const checkLogin = async () => {
     const r = await api(url, 'GET', '/user', { auth: basicAuth(user, pass) });
-    return r.ok ? r.data.login : null;
+    profile = r.ok ? r.data : null;
+    return profile?.login || null;
   };
 
   let login = user && pass ? await checkLogin() : null;
   if (login) ok(`using saved git login (${user})`);
   while (!login) {
-    if (user) warn(`saved login for '${user}' missing or invalid`);
+    if (user && !newAccount) warn(`saved login for '${user}' missing or invalid`);
     user = (await ask(`  Gitea username${user ? ` [${user}]` : ''}: `)) || user;
     pass = await ask('  Gitea password: ', { hidden: true });
     login = await checkLogin();
     if (login) {
-      git(['credential', 'approve'], { input: `protocol=https\nhost=${host}\nusername=${user}\npassword=${pass}\n\n` });
-      ok('password saved for git');
+      if (!newAccount) {
+        git(['credential', 'approve'], { input: `protocol=https\nhost=${host}\nusername=${user}\npassword=${pass}\n\n` });
+        ok('password saved for git');
+      }
     } else {
       warn('login failed — try again (Ctrl+C to abort)');
     }
@@ -171,10 +219,66 @@ async function setup() {
   });
   if (!r.ok || !r.data?.sha1) die(`could not create access token (HTTP ${r.status}): ${r.data?.message || ''}`);
   const cfg = { url, user: login, token: r.data.sha1, tokenName };
+  if (newAccount) {
+    // commits made while this account is active use its own name/email
+    const defName = profile?.full_name || login;
+    const defEmail = profile?.email || '';
+    cfg.gitName = (await ask(`  Name for commits [${defName}]: `)) || defName;
+    cfg.gitEmail = (await ask(`  Email for commits${defEmail ? ` [${defEmail}]` : ''}: `)) || defEmail;
+    if (!cfg.gitEmail) die('an email for commits is required');
+  }
   saveConfig(cfg);
   ok(`access token '${tokenName}' saved to ${CONFIG_FILE.replace(os.homedir(), '~')}`);
-  ok(`ready — logged in as ${login}`);
+  ok(`ready — active account: ${accountId(cfg)}`);
   return cfg;
+}
+
+// ---------------------------------------------------------------- accounts
+function listAccounts() {
+  const store = loadStore();
+  const ids = Object.keys(store.accounts);
+  step('Accounts');
+  if (!ids.length) return void warn('no accounts yet — run: ctx setup');
+  ids.forEach((id, i) => {
+    const a = store.accounts[id];
+    const mark = id === store.current ? c.green('*') : ' ';
+    const who = a.gitEmail ? c.dim(` — commits as ${a.gitName} <${a.gitEmail}>`) : c.dim(' — commits as your global git identity');
+    console.log(`  ${mark} ${i + 1}. ${id === store.current ? c.bold(id) : id}${who}`);
+  });
+  console.log(`\n  ${c.dim('switch: ctx switch <number|name> · add: ctx account add · remove: ctx account remove <number|name>')}`);
+}
+
+async function pickAccount(arg, verb) {
+  const store = loadStore();
+  const ids = Object.keys(store.accounts);
+  if (!ids.length) die('no accounts yet — run: ctx setup');
+  if (!arg) {
+    listAccounts();
+    arg = await ask(`\n  Account to ${verb} (number or name): `);
+  }
+  const byNum = /^\d+$/.test(arg) ? ids[Number(arg) - 1] : null;
+  const matches = byNum ? [byNum] : ids.filter((id) => id === arg || id.split('@')[0] === arg || id.split('@')[1] === arg);
+  if (matches.length === 0) die(`no account matches '${arg}' — see: ctx accounts`);
+  if (matches.length > 1) die(`'${arg}' matches several accounts (${matches.join(', ')}) — use the number or full name`);
+  return { store, id: matches[0] };
+}
+
+async function switchAccount(arg) {
+  const { store, id } = await pickAccount(arg, 'switch to');
+  store.current = id;
+  saveStore(store);
+  ok(`switched to ${c.bold(id)}`);
+}
+
+async function removeAccount(arg) {
+  const { store, id } = await pickAccount(arg, 'remove');
+  const { tokenName, url } = store.accounts[id];
+  delete store.accounts[id];
+  if (store.current === id) store.current = Object.keys(store.accounts)[0] || null;
+  saveStore(store);
+  ok(`removed ${id} from cortex`);
+  if (tokenName) console.log(`  ${c.dim(`its access token '${tokenName}' still exists — delete it at ${url}/user/settings/applications`)}`);
+  store.current ? ok(`active account: ${store.current}`) : warn('no accounts left — run: ctx setup');
 }
 
 async function whoami() {
@@ -182,7 +286,8 @@ async function whoami() {
   if (!cfg?.token) die('not set up yet — run: cortex setup');
   const r = await api(cfg.url, 'GET', '/user', { auth: tokenAuth(cfg) });
   if (!r.ok) die(`token rejected (HTTP ${r.status}) — run: cortex setup`);
-  console.log(`${r.data.login} on ${cfg.url}`);
+  const others = Object.keys(loadStore().accounts).length - 1;
+  console.log(`${r.data.login} on ${cfg.url}${others > 0 ? c.dim(`  (+${others} other account${others > 1 ? 's' : ''} — ctx accounts)`) : ''}`);
 }
 
 function sanitizeName(s) {
@@ -265,8 +370,8 @@ async function scan() {
     const rows = tea.out.split('\n').map((l) => l.trim().split(/\s+/)).filter((t) => /^https?:\/\//.test(t[1] || ''));
     rows.length ? rows.forEach((t) => ok(`tea: ${t[3] || '?'} @ ${t[1]} (login '${t[0]}')`)) : warn('tea installed but no logins');
   }
-  const own = loadConfig();
-  if (own?.token) ok(`cortex: ${own.user} @ ${own.url}`);
+  const store = loadStore();
+  for (const id of Object.keys(store.accounts)) ok(`cortex: ${id}${id === store.current ? ' (active)' : ''}`);
 
   step('Scan: SSH');
   const sshDir = path.join(home, '.ssh');
@@ -472,7 +577,7 @@ async function push(argName, opts) {
         if (typed) { msg = typed; body = ''; }
       }
     }
-    git(body ? ['commit', '-m', msg, '-m', body] : ['commit', '-m', msg]);
+    git([...identityArgs(cfg), 'commit', '-m', msg, ...(body ? ['-m', body] : [])]);
     const files = git(['show', '--stat', '--format=', 'HEAD']).out.split('\n').pop();
     ok(`committed "${msg}"${files ? c.dim(' — ' + files.trim()) : ''}`);
   } else if (!hasHead) {
@@ -484,7 +589,9 @@ async function push(argName, opts) {
   step('Push');
   const branch = git(['symbolic-ref', '--short', 'HEAD'], { check: false }).out;
   if (!branch) die('not on a branch (detached HEAD) — checkout a branch first');
-  const pushed = git(['push', '-u', 'origin', branch], { check: false, inherit: true });
+  const auth = pushAuth(cfg, git(['remote', 'get-url', 'origin']).out);
+  if (auth.args.length) ok(`as ${accountId(cfg)}`);
+  const pushed = git([...auth.args, 'push', '-u', 'origin', branch], { check: false, inherit: true, env: auth.env });
   if (pushed.code !== 0) {
     die(`push failed — if the server repo already has commits, run "git pull --rebase origin ${branch}" then cortex push again`);
   }
@@ -566,15 +673,22 @@ async function update(opts) {
   }
 
   step(`Installing ${pkg.name}@${latest}`);
-  const r = spawnSync('npm', ['install', '-g', `${pkg.name}@${latest}`, '--no-fund', '--no-audit'], {
-    stdio: 'inherit',
-    shell: process.platform === 'win32',
-  });
-  if (r.error) die(`could not run npm (${r.error.code || r.error.message})`);
-  if (r.status !== 0) {
-    die('npm install failed — if it is a permissions error, fix your npm global folder or run with sudo');
+  // a just-published version can take a minute to reach npm's mirrors (ETARGET) — bypass the cache and retry
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const r = spawnSync('npm', ['install', '-g', `${pkg.name}@${latest}`, '--prefer-online', '--no-fund', '--no-audit'], {
+      encoding: 'utf8',
+      stdio: ['inherit', 'inherit', 'pipe'],
+      shell: process.platform === 'win32',
+    });
+    if (r.error) die(`could not run npm (${r.error.code || r.error.message})`);
+    if (r.status === 0) return void ok(`updated ${VERSION} → ${latest}`);
+    if (!/ETARGET|notarget/.test(r.stderr || '') || attempt === 4) {
+      process.stderr.write(r.stderr || '');
+      die('npm install failed — if it is a permissions error, fix your npm global folder or run with sudo');
+    }
+    warn(`${latest} was just published and is not downloadable yet — retrying in 30s (${attempt}/3)`);
+    await new Promise((res) => setTimeout(res, 30000));
   }
-  ok(`updated ${VERSION} → ${latest}`);
 }
 
 function help() {
@@ -589,7 +703,11 @@ ${c.bold('Usage')}
   cortex setup                        one-time login (runs automatically on first push)
   cortex scan                         find git installs, logins, SSH keys and servers on this machine
   cortex msg                          stage all changes and preview the generated commit message
-  cortex whoami                       show the logged-in account
+  cortex whoami                       show the active account
+  cortex accounts                     list accounts (* = active)
+  cortex account add                  log in to another account / server (alias: login)
+  cortex switch [number|name]         switch the active account (asks if not given)
+  cortex account remove [number|name] remove an account from cortex (alias: logout)
   cortex update                       show installed vs latest version and install the latest
                                      (alias: upgrade · --check only checks · --force reinstalls)
 
@@ -638,6 +756,14 @@ async function main() {
   if (opts.help || !cmd || cmd === 'help') return help();
   if (cmd === 'setup') return void (await setup());
   if (cmd === 'whoami') return whoami();
+  if (cmd === 'accounts' || (cmd === 'account' && (!rest[0] || rest[0] === 'list'))) return listAccounts();
+  if ((cmd === 'account' && rest[0] === 'add') || cmd === 'login') return void (await setup({ newAccount: true }));
+  if (cmd === 'switch' || cmd === 'use' || (cmd === 'account' && rest[0] === 'switch')) {
+    return switchAccount(cmd === 'account' ? rest[1] : rest[0]);
+  }
+  if ((cmd === 'account' && rest[0] === 'remove') || cmd === 'logout') {
+    return removeAccount(cmd === 'account' ? rest[1] : rest[0]);
+  }
   if (cmd === 'scan') return scan();
   if (cmd === 'update' || cmd === 'upgrade') return update(opts);
   if (cmd === 'msg') {

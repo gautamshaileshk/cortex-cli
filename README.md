@@ -33,7 +33,11 @@ Run it again later to commit and push new changes.
 | `ctx msg` | stage all changes and preview the generated commit message |
 | `ctx scan` | show git installs, config, CLI logins (gh / glab / tea), SSH keys and the git servers your local projects use |
 | `ctx setup` | one-time login (runs automatically on first push) |
-| `ctx whoami` | show the logged-in account |
+| `ctx whoami` | show the active account |
+| `ctx accounts` | list your accounts (`*` = active) |
+| `ctx account add` | log in to another account or server (alias `ctx login`) |
+| `ctx switch [number\|name]` | switch the active account (asks if not given) |
+| `ctx account remove [number\|name]` | remove an account from cortex (alias `ctx logout`) |
 | `ctx update` | show installed vs latest version and install the latest (alias `ctx upgrade`, `--check` to only check) |
 
 ### Push options
@@ -51,7 +55,19 @@ Run it again later to commit and push new changes.
 
 On first run Cortex scans your system, asks for your Gitea server URL, uses the git login already saved for that server (or asks for your username and password), and creates a personal access token stored in `~/.config/cortex/config.json` (readable only by you).
 
-To switch to a different Gitea server later:
+### Multiple accounts
+
+```bash
+ctx account add      # server URL, username, password, name/email for commits
+ctx accounts         # * 1. you@git.company.com
+                     #   2. side-project@git.example.com
+ctx switch 2         # or: ctx switch side-project
+ctx push             # creates the repo, commits and pushes as the active account
+```
+
+Each account gets its own access token. Pushes always authenticate with the active account's token (not whatever login your keychain holds), and commits use the name/email you chose for that account.
+
+To point the active setup at a different Gitea server:
 
 ```bash
 export CORTEX_URL=https://git.example.com
